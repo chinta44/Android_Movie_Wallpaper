@@ -14,6 +14,7 @@ import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -138,14 +139,20 @@ private fun SettingsScreen() {
         }
     }
 
-    // 動画選択は標準のドキュメントピッカー（ACTION_OPEN_DOCUMENT）を使う
+    // 動画選択は Android Photo Picker（動画のみ）を使う。
+    // ドキュメントピッカーと違い、動画だけがサムネイル付きで並び、
+    // 選択できない画像ファイルがグレー表示で混ざることもない
     val pickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
+        ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            // 永続化権限が取れていない URI を登録すると、壁紙サービス側で
-            // 再生時にアクセスできず失敗するため、取得できた場合だけ登録する
-            val granted = runCatching {
+            // Photo Picker の URI は takePersistableUriPermission が使えない
+            // （SecurityException になる）が、読み取り許可はシステム側で保持されるため
+            // 永続化をスキップしてそのまま登録する。
+            // それ以外の URI（旧 SAF 登録や古い端末でのフォールバック選択）は、
+            // 永続化権限が取れていないと壁紙サービス側で再生時にアクセスできず
+            // 失敗するため、取得できた場合だけ登録する
+            val granted = isPhotoPickerUri(uri) || runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
@@ -285,10 +292,13 @@ private fun SettingsScreen() {
                             }) { Text("表示する") }
                         }
                         TextButton(onClick = {
-                            runCatching {
-                                context.contentResolver.releasePersistableUriPermission(
-                                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                )
+                            // Photo Picker URI には永続化権限が無いので解放も不要
+                            if (!isPhotoPickerUri(uri)) {
+                                runCatching {
+                                    context.contentResolver.releasePersistableUriPermission(
+                                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                                }
                             }
                             WallpaperPreferences.removeVideo(context, uri)
                             refresh()
@@ -297,7 +307,13 @@ private fun SettingsScreen() {
                 }
             }
             Button(
-                onClick = { pickerLauncher.launch(arrayOf("video/*")) },
+                onClick = {
+                    pickerLauncher.launch(
+                        PickVisualMediaRequest(
+                            ActivityResultContracts.PickVisualMedia.VideoOnly
+                        )
+                    )
+                },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("動画を追加")
@@ -445,6 +461,20 @@ private fun loadVideoThumbnail(context: Context, uri: Uri): Bitmap? = runCatchin
         }
     }
 }.getOrNull()
+
+/**
+ * Android Photo Picker が返した URI かどうかを authority で判別する。
+ * - システム版（Android 13+）: content://media/picker/... や picker_get_content
+ * - バックポート版: authority に photopicker を含む
+ * これらは takePersistableUriPermission の対象外で、読み取り許可は
+ * システム側で保持される。SAF の URI（ドキュメントプロバイダ）とは区別する。
+ */
+private fun isPhotoPickerUri(uri: Uri): Boolean {
+    val authority = uri.authority ?: return false
+    if (authority.contains("photopicker")) return true
+    return authority == "media" &&
+        uri.pathSegments.firstOrNull()?.startsWith("picker") == true
+}
 
 private fun queryDisplayName(context: Context, uri: Uri): String {
     var name: String? = null

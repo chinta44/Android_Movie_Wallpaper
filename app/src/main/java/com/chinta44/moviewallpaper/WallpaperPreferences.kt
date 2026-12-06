@@ -7,7 +7,9 @@ import android.net.Uri
  * 壁紙アプリの設定保存。
  *
  * - 登録動画は順序が意味を持つ（日替わり切替）ため、改行区切りの文字列で保持する
- * - 動画 URI は SAF の永続化権限（takePersistableUriPermission）とセットで使う前提
+ * - 動画 URI は Photo Picker 経由（読み取り許可はシステム側で保持）か、
+ *   旧 SAF 経由（takePersistableUriPermission で永続化済み）のどちらか。
+ *   どちらも URI 文字列の保存だけで壁紙サービス側から読み取れる
  */
 object WallpaperPreferences {
     private const val PREF_NAME = "movie_wallpaper_prefs"
