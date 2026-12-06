@@ -588,8 +588,8 @@ private fun VideoPreview(uri: Uri, fitMode: String) {
                     var aspect =
                         videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
                     // .mov 等の回転メタデータがある動画は縦横が入れ替わる
-                    if (videoSize.rotationDegrees == 90 ||
-                        videoSize.rotationDegrees == 270
+                    if (videoSize.unappliedRotationDegrees == 90 ||
+                        videoSize.unappliedRotationDegrees == 270
                     ) {
                         aspect = 1f / aspect
                     }
