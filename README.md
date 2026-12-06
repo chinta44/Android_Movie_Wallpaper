@@ -4,7 +4,7 @@
 v2.0.0 でゼロから作り直しました（旧バージョンは v1.3.0 系統）。
 
 - アプリ ID：`com.chinta44.moviewallpaper`
-- バージョン：2.0.1（versionCode 21）。バージョンの単一の源は `app/build.gradle.kts` で、設定画面は PackageManager から読み取って表示します
+- バージョン：2.0.2（versionCode 22）。バージョンの単一の源は `app/build.gradle.kts` で、設定画面は PackageManager から読み取って表示します
 
 ## 機能
 
