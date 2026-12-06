@@ -6,22 +6,23 @@ plugins {
 // リリース署名は環境変数がある場合のみ有効化する。
 // キーストア自体とパスワードは GitHub Secrets 等で管理し、リポジトリには含めない。
 //   KEYSTORE_FILE      : キーストアファイルのパス
-//   KEYSTORE_PASSWORD  : キーストアのパスワード
+//   KEYSTORE_PASSWORD  : ストアパスワード
 //   KEY_ALIAS          : 鍵エイリアス
 //   KEY_PASSWORD       : 鍵パスワード
 val keystoreFilePath: String? = System.getenv("KEYSTORE_FILE")
 val hasReleaseKeystore: Boolean = !keystoreFilePath.isNullOrBlank()
 
 android {
-    namespace = "com.example.videowallpaper"
+    namespace = "com.chinta44.moviewallpaper"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.videowallpaper"
-        minSdk = 24
+        applicationId = "com.chinta44.moviewallpaper"
+        minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.3.0"
+        // バージョンの単一の源はこのファイル。設定画面は PackageManager から読み取る。
+        versionCode = 20
+        versionName = "2.0.0"
     }
 
     signingConfigs {
@@ -49,6 +50,13 @@ android {
         }
     }
 
+    buildFeatures {
+        compose = true
+    }
+    composeOptions {
+        kotlinCompilerExtensionVersion = "1.5.14"
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -60,8 +68,14 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.android.material:material:1.12.0")
+    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.0")
+
+    // Jetpack Compose
+    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.material3:material3")
 
     // ExoPlayer 動画再生エンジン
     implementation("androidx.media3:media3-exoplayer:1.3.1")

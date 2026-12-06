@@ -5,20 +5,26 @@
         android:name="android.software.live_wallpaper"
         android:required="true" />
 
+    <!-- アップデート確認・APK ダウンロード用 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- ダウンロードした APK のインストール起動用 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- 動画の選択は Storage Access Framework (SAF) 経由で行うため、
-         READ_MEDIA_VIDEO / READ_EXTERNAL_STORAGE の権限は不要（宣言を削除済み） -->
+         READ_MEDIA_VIDEO / READ_EXTERNAL_STORAGE 等の権限は不要 -->
 
     <application
-        android:allowBackup="true"
-        android:icon="@drawable/ic_launcher"
-        android:label="動く動画壁紙"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+        android:theme="@style/Theme.MovieWallpaper">
 
         <activity
-            android:name=".SettingsActivity"
+            android:name=".MainActivity"
             android:exported="true"
-            android:label="壁紙設定">
+            android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -26,10 +32,10 @@
         </activity>
 
         <service
-            android:name=".VideoWallpaperService"
+            android:name=".MovieWallpaperService"
             android:enabled="true"
             android:exported="true"
-            android:label="動画ライブ壁紙エンジン"
+            android:label="@string/wallpaper_service_label"
             android:permission="android.permission.BIND_WALLPAPER">
             <intent-filter>
                 <action android:name="android.service.wallpaper.WallpaperService" />
@@ -39,6 +45,16 @@
                 android:name="android.service.wallpaper"
                 android:resource="@xml/wallpaper" />
         </service>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

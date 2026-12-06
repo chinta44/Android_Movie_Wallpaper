@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose 画面が主体のため、土台はプラットフォームの NoActionBar テーマを使う -->
+    <style name="Theme.MovieWallpaper" parent="android:Theme.Material.NoActionBar" />
+</resources>

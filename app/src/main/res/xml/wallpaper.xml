@@ -2,4 +2,4 @@
 <wallpaper xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/wallpaper_description"
     android:author="@string/app_name"
-    android:settingsActivity="com.example.videowallpaper.SettingsActivity" />
+    android:settingsActivity="com.chinta44.moviewallpaper.MainActivity" />
