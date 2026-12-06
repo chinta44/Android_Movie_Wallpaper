@@ -28,6 +28,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import kotlin.math.roundToInt
 
+/** 非表示がこの時間続いたらプレイヤーを解放する（5分） */
+private const val HIDDEN_RELEASE_DELAY_MS = 5 * 60 * 1000L
+
 /**
 * 端末内・SDカード内の動画をホーム画面の壁紙として再生するWallpaperService。
 * バッテリー消費を最小限に抑えるためのライフサイクル管理を徹底しています。
@@ -412,8 +415,8 @@ class VideoWallpaperService: WallpaperService() {
                     return pct <= BatteryOptimizationManager.LOW_BATTERY_THRESHOLD_PCT
                 }
             }
-            return batteryOptimizationManager.currentBatteryPct()
-            in 0..BatteryOptimizationManager.LOW_BATTERY_THRESHOLD_PCT
+            return batteryOptimizationManager.currentBatteryPct() in
+                0..BatteryOptimizationManager.LOW_BATTERY_THRESHOLD_PCT
         }
 
         override fun onDestroy() {
@@ -425,11 +428,6 @@ class VideoWallpaperService: WallpaperService() {
                 // 無視
             }
             releasePlayer()
-        }
-
-        companion object {
-            /** 非表示がこの時間続いたらプレイヤーを解放する（5分） */
-            private const val HIDDEN_RELEASE_DELAY_MS = 5 * 60 * 1000L
         }
     }
 }
