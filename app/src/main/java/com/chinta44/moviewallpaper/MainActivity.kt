@@ -4,14 +4,21 @@ import android.app.WallpaperManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,7 +26,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -45,6 +54,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -54,7 +66,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,6 +102,7 @@ private fun SettingsScreen() {
     var fitMode by remember { mutableStateOf(WallpaperPreferences.FIT_MODE_CROP) }
     var dailyRotation by remember { mutableStateOf(false) }
     var playbackError by remember { mutableStateOf<String?>(null) }
+    var pickerMessage by remember { mutableStateOf<String?>(null) }
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
 
     fun refresh() {
@@ -123,15 +138,24 @@ private fun SettingsScreen() {
         }
     }
 
+    // 動画選択は標準のドキュメントピッカー（ACTION_OPEN_DOCUMENT）を使う
     val pickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            // 永続化権限が取れていない URI を登録すると、壁紙サービス側で
+            // 再生時にアクセスできず失敗するため、取得できた場合だけ登録する
+            val granted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
+            }.isSuccess
+            if (!granted) {
+                pickerMessage =
+                    "動画へのアクセス許可を取得できませんでした。端末の保存場所にある動画を選び直してください。"
+                return@rememberLauncherForActivityResult
             }
+            pickerMessage = null
             val index = WallpaperPreferences.addVideo(context, uri)
             WallpaperPreferences.setActiveIndex(context, index)
             WallpaperPreferences.setLastShownDate(
@@ -242,6 +266,8 @@ private fun SettingsScreen() {
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        VideoThumbnail(uri = uri)
+                        Spacer(Modifier.size(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(queryDisplayName(context, uri))
                             if (index == activeIndex) {
@@ -275,6 +301,12 @@ private fun SettingsScreen() {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("動画を追加")
+            }
+            if (pickerMessage != null) {
+                Text(
+                    text = pickerMessage!!,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
 
             // フィット方法
@@ -369,6 +401,50 @@ private fun VideoPreview(uri: Uri, fitMode: String) {
             .height(240.dp)
     )
 }
+
+/** 登録済み動画のサムネイル（取得できるまで・できない場合はプレースホルダ） */
+@Composable
+private fun VideoThumbnail(uri: Uri) {
+    val context = LocalContext.current
+    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uri) {
+        bitmap = withContext(Dispatchers.IO) { loadVideoThumbnail(context, uri) }
+    }
+    val shape = RoundedCornerShape(8.dp)
+    val current = bitmap
+    if (current != null) {
+        Image(
+            bitmap = current.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(56.dp)
+                .clip(shape)
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        )
+    }
+}
+
+/** API 29+ は ContentResolver.loadThumbnail、それ未満は MediaMetadataRetriever で取得 */
+private fun loadVideoThumbnail(context: Context, uri: Uri): Bitmap? = runCatching {
+    if (Build.VERSION.SDK_INT >= 29) {
+        context.contentResolver.loadThumbnail(uri, Size(192, 192), null)
+    } else {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            retriever.frameAtTime
+        } finally {
+            retriever.release()
+        }
+    }
+}.getOrNull()
 
 private fun queryDisplayName(context: Context, uri: Uri): String {
     var name: String? = null

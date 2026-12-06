@@ -67,18 +67,24 @@ class MovieWallpaperService : WallpaperService() {
         private var loadedUri: Uri? = null
         private var fallbackBitmap: Bitmap? = null
 
-        private val releasePlayerRunnable = Runnable { releasePlayer() }
+        /** setFixedSize を最後に適用したサイズ。同じ値での再適用（サーフェス再生成の誘発）を避ける */
+        private var lastFixedWidth = -1
+        private var lastFixedHeight = -1
+
+        private val releasePlayerRunnable = Runnable { runCatching { releasePlayer() } }
 
         private val batteryReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    Intent.ACTION_BATTERY_LOW -> {
-                        batteryLowLatched = true
-                        applyPlaybackState()
-                    }
-                    Intent.ACTION_BATTERY_OKAY -> {
-                        batteryLowLatched = false
-                        applyPlaybackState()
+                guard("batteryReceiver") {
+                    when (intent?.action) {
+                        Intent.ACTION_BATTERY_LOW -> {
+                            batteryLowLatched = true
+                            applyPlaybackState()
+                        }
+                        Intent.ACTION_BATTERY_OKAY -> {
+                            batteryLowLatched = false
+                            applyPlaybackState()
+                        }
                     }
                 }
             }
@@ -97,16 +103,18 @@ class MovieWallpaperService : WallpaperService() {
 
         private val playerListener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                WallpaperPreferences.savePlaybackError(
-                    appContext,
-                    "再生エラー: ${error.errorCodeName}"
-                )
-                showFallback()
+                runCatching {
+                    WallpaperPreferences.savePlaybackError(
+                        appContext,
+                        "再生エラー: ${error.errorCodeName}"
+                    )
+                }
+                runCatching { showFallback() }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    WallpaperPreferences.savePlaybackError(appContext, null)
+                    runCatching { WallpaperPreferences.savePlaybackError(appContext, null) }
                 }
             }
 
@@ -114,25 +122,27 @@ class MovieWallpaperService : WallpaperService() {
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     videoWidth = videoSize.width
                     videoHeight = videoSize.height
-                    updateSurfaceSize()
+                    guard("onVideoSizeChanged") { updateSurfaceSize() }
                 }
             }
         }
 
         override fun onCreate(surfaceHolder: SurfaceHolder) {
             super.onCreate(surfaceHolder)
-            setTouchEventsEnabled(true)
-            batteryLowLatched = detectInitialBatteryLow()
-            val filter = IntentFilter().apply {
-                addAction(Intent.ACTION_BATTERY_LOW)
-                addAction(Intent.ACTION_BATTERY_OKAY)
-            }
-            if (Build.VERSION.SDK_INT >= 33) {
-                this@MovieWallpaperService.registerReceiver(
-                    batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED
-                )
-            } else {
-                this@MovieWallpaperService.registerReceiver(batteryReceiver, filter)
+            guard("onCreate") {
+                setTouchEventsEnabled(true)
+                batteryLowLatched = detectInitialBatteryLow()
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_BATTERY_LOW)
+                    addAction(Intent.ACTION_BATTERY_OKAY)
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    this@MovieWallpaperService.registerReceiver(
+                        batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED
+                    )
+                } else {
+                    this@MovieWallpaperService.registerReceiver(batteryReceiver, filter)
+                }
             }
         }
 
@@ -141,25 +151,29 @@ class MovieWallpaperService : WallpaperService() {
             runCatching {
                 this@MovieWallpaperService.unregisterReceiver(batteryReceiver)
             }
-            releasePlayer()
-            thumbnailExecutor.shutdownNow()
+            runCatching { releasePlayer() }
+            runCatching { thumbnailExecutor.shutdownNow() }
             super.onDestroy()
         }
 
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
-            ensurePlayer()
-            loadActiveVideo()
+            guard("onSurfaceCreated") {
+                ensurePlayer()
+                loadActiveVideo()
+            }
         }
 
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             super.onSurfaceChanged(holder, format, width, height)
-            updateSurfaceSize()
+            guard("onSurfaceChanged") { updateSurfaceSize() }
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             handler.removeCallbacks(releasePlayerRunnable)
-            releasePlayer()
+            lastFixedWidth = -1
+            lastFixedHeight = -1
+            runCatching { releasePlayer() }
             super.onSurfaceDestroyed(holder)
         }
 
@@ -168,20 +182,44 @@ class MovieWallpaperService : WallpaperService() {
             isVisibleNow = visible
             if (visible) {
                 handler.removeCallbacks(releasePlayerRunnable)
-                ensurePlayer()
-                if (maybeRotateDaily()) {
-                    loadActiveVideo()
+                guard("onVisibilityChanged") {
+                    ensurePlayer()
+                    if (maybeRotateDaily()) {
+                        loadActiveVideo()
+                    }
+                    applyPlaybackState()
                 }
-                applyPlaybackState()
             } else {
-                player?.pause()
+                runCatching { player?.pause() }
                 handler.postDelayed(releasePlayerRunnable, HIDDEN_RELEASE_DELAY_MS)
             }
         }
 
         override fun onTouchEvent(event: MotionEvent) {
-            gestureDetector.onTouchEvent(event)
+            runCatching { gestureDetector.onTouchEvent(event) }
             super.onTouchEvent(event)
+        }
+
+        // ---- 安全網 ----
+
+        /**
+         * Engine の処理で例外が出てもプロセスごと落とさず、静止画フォールバックに留める。
+         * 例外内容は設定画面の「壁紙の状態」に表示されるよう prefs へ記録する
+         * （端末固有の不具合を次回報告で特定できるようにするため）。
+         */
+        private fun guard(where: String, block: () -> Unit) {
+            try {
+                block()
+            } catch (t: Throwable) {
+                runCatching {
+                    WallpaperPreferences.savePlaybackError(
+                        appContext,
+                        "壁紙エンジン例外（$where）: ${t.javaClass.simpleName}: " +
+                            (t.message ?: "詳細なし")
+                    )
+                }
+                runCatching { showFallback() }
+            }
         }
 
         // ---- プレイヤー管理 ----
@@ -200,14 +238,19 @@ class MovieWallpaperService : WallpaperService() {
         }
 
         private fun releasePlayer() {
-            player?.removeListener(playerListener)
-            player?.release()
+            val p = player ?: return
             player = null
+            runCatching { p.removeListener(playerListener) }
+            runCatching { p.release() }
         }
 
         private fun loadActiveVideo() {
             maybeRotateDaily()
             val uri = WallpaperPreferences.getActiveVideoUri(appContext)
+            if (uri != loadedUri) {
+                // 動画が切り替わったら、前の動画のフォールバック画像は使わない
+                fallbackBitmap = null
+            }
             loadedUri = uri
             if (uri == null) {
                 WallpaperPreferences.savePlaybackError(appContext, "動画が未選択です")
@@ -299,7 +342,13 @@ class MovieWallpaperService : WallpaperService() {
                     (frameH * videoAspect).toInt() to frameH
                 }
             }
-            if (w > 0 && h > 0) holder.setFixedSize(w, h)
+            // 同じサイズでの setFixedSize はサーフェスの再生成を誘発し、
+            // 再生中プレイヤーとの競合の元になるため、値が変わったときだけ適用する
+            if (w > 0 && h > 0 && (w != lastFixedWidth || h != lastFixedHeight)) {
+                lastFixedWidth = w
+                lastFixedHeight = h
+                holder.setFixedSize(w, h)
+            }
         }
 
         // ---- 静止画フォールバック ----
@@ -314,20 +363,26 @@ class MovieWallpaperService : WallpaperService() {
                 drawFallbackBitmap(fallbackBitmap)
                 return
             }
-            thumbnailExecutor.execute {
-                val bmp = runCatching {
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(appContext, uri)
-                        retriever.frameAtTime
-                    } finally {
-                        retriever.release()
+            // Engine 破棄後（executor shutdown 済み）に呼ばれても例外にしない
+            val submitted = runCatching {
+                thumbnailExecutor.execute {
+                    val bmp = runCatching {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(appContext, uri)
+                            retriever.frameAtTime
+                        } finally {
+                            retriever.release()
+                        }
+                    }.getOrNull()
+                    handler.post {
+                        fallbackBitmap = bmp
+                        drawFallbackBitmap(bmp)
                     }
-                }.getOrNull()
-                handler.post {
-                    fallbackBitmap = bmp
-                    drawFallbackBitmap(bmp)
                 }
+            }.isSuccess
+            if (!submitted) {
+                drawFallbackBitmap(null)
             }
         }
 
