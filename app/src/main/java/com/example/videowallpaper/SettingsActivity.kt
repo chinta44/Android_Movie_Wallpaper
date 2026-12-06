@@ -429,11 +429,10 @@ class SettingsActivity : AppCompatActivity() {
     private fun setupPreview(uri: Uri) {
         previewCard.visibility = View.VISIBLE
         if (previewPlayer == null) {
-            val trackSelector = DefaultTrackSelector(this).apply {
-                parameters = buildUponParameters()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
-                    .build()
-            }
+            val trackSelector = DefaultTrackSelector(this)
+            val trackSelectorParams = trackSelector.buildUponParameters()
+            trackSelectorParams.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            trackSelector.parameters = trackSelectorParams.build()
             previewPlayer = ExoPlayer.Builder(this)
                 .setTrackSelector(trackSelector)
                 .build()
