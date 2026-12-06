@@ -21,8 +21,8 @@ android {
         minSdk = 26
         targetSdk = 34
         // バージョンの単一の源はこのファイル。設定画面は PackageManager から読み取る。
-        versionCode = 24
-        versionName = "2.0.4"
+        versionCode = 25
+        versionName = "2.0.5"
     }
 
     signingConfigs {

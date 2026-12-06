@@ -23,6 +23,12 @@ object UpdateChecker {
 
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/chinta44/Android_Movie_Wallpaper/releases/latest"
+    private const val LATEST_RELEASE_PAGE =
+        "https://github.com/chinta44/Android_Movie_Wallpaper/releases/latest"
+    private const val RELEASE_DOWNLOAD_BASE =
+        "https://github.com/chinta44/Android_Movie_Wallpaper/releases/download"
+    // リリース APK のファイル名はワークフローで固定（app-release.apk）
+    private const val APK_ASSET_NAME = "app-release.apk"
 
     data class ReleaseInfo(
         val version: String,
@@ -39,14 +45,52 @@ object UpdateChecker {
         }
     }
 
+    // GitHub API は User-Agent の無いリクエストを拒否するため、明示的に付ける
+    private const val USER_AGENT = "AndroidMovieWallpaper (chinta44/Android_Movie_Wallpaper)"
+
     /** 最新リリースを取得する。APK アセットが無い・通信失敗などの場合は null */
     suspend fun fetchLatestRelease(): ReleaseInfo? = withContext(Dispatchers.IO) {
+        // 主経路は releases/latest のリダイレクト先タグを読む方式。
+        // 未認証 GitHub API は IP 単位で 60回/時 の制限があり、モバイル回線の
+        // 共有 IP では 403 になって更新に気づけないことがあるため。
+        // リダイレクト方式が失敗したら API 方式へフォールバックし、
+        // それも失敗したら1回だけ再試行する
+        fetchLatestReleaseViaRedirect()
+            ?: fetchLatestReleaseOnce()
+            ?: fetchLatestReleaseViaRedirect()
+    }
+
+    /** releases/latest → releases/tag/vX.Y.Z のリダイレクトから最新タグを読む */
+    private fun fetchLatestReleaseViaRedirect(): ReleaseInfo? = runCatching {
+        val connection = (URL(LATEST_RELEASE_PAGE).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = false
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
+        try {
+            val location = connection.getHeaderField("Location") ?: return@runCatching null
+            val tag = location.substringAfterLast("/tag/", "")
+                .substringBefore("?").trim()
+            if (tag.isBlank()) return@runCatching null
+            ReleaseInfo(
+                version = tag.removePrefix("v"),
+                apkDownloadUrl = "$RELEASE_DOWNLOAD_BASE/$tag/$APK_ASSET_NAME"
+            )
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+
+    private fun fetchLatestReleaseOnce(): ReleaseInfo? =
         runCatching {
             val connection = (URL(LATEST_RELEASE_API).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 10_000
                 setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", USER_AGENT)
             }
             try {
                 if (connection.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
@@ -69,7 +113,6 @@ object UpdateChecker {
                 connection.disconnect()
             }
         }.getOrNull()
-    }
 
     /** remote が current より新しければ true（"2.0.1" のような数値ドット形式で比較） */
     fun isNewer(remote: String, current: String): Boolean {
@@ -99,6 +142,7 @@ object UpdateChecker {
                     connectTimeout = 15_000
                     readTimeout = 30_000
                     instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", USER_AGENT)
                 }
                 try {
                     connection.inputStream.use { input ->

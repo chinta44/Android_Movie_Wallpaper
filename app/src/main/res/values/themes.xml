@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Compose 画面が主体のため、土台はプラットフォームの NoActionBar テーマを使う -->
-    <style name="Theme.MovieWallpaper" parent="android:Theme.Material.NoActionBar" />
+    <!-- Compose 画面が主体のため、土台はプラットフォームの NoActionBar テーマを使う。
+         起動直後の白フラッシュを避けるため、先代の背景色 #FFF8F9 を敷く -->
+    <style name="Theme.MovieWallpaper" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FFF8F9</item>
+        <item name="android:statusBarColor">#FFF8F9</item>
+        <item name="android:navigationBarColor">#FFF8F9</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
 </resources>
