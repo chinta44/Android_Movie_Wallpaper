@@ -19,19 +19,37 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 
 class SettingsActivity : AppCompatActivity() {
 
     private lateinit var tvSelectedVideoStatus: TextView
     private lateinit var tvSelectedVideoSub: TextView
+    private lateinit var tvPlaybackError: TextView
+    private lateinit var previewCard: LinearLayout
+    private lateinit var playerView: PlayerView
+    private lateinit var btnFitCrop: Button
+    private lateinit var btnFitFit: Button
+
+    private var previewPlayer: ExoPlayer? = null
+    private var currentVideoUri: Uri? = null
 
     private val selectVideoLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             StoragePickerHelper.persistUriPermission(this, uri)
-            val fileName = getFileNameFromUri(uri)
-            updateVideoStatusDisplay(fileName)
+            // 新しい動画を選んだら、以前の再生エラー表示はクリアする
+            WallpaperPreferences.savePlaybackError(this, null)
+            currentVideoUri = uri
+            updateVideoStatusDisplay(getFileNameFromUri(uri))
+            setupPreview(uri)
+            refreshPlaybackErrorDisplay()
             Toast.makeText(this, "💖 動画を選択しました！「壁紙に設定する」を押してね", Toast.LENGTH_LONG).show()
         }
     }
@@ -60,9 +78,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(ivIcon)
 
-        // 2. バージョンバッジ (v1.2.0)
+        // 2. バージョンバッジ (v1.3.0)
         val tvVersion = TextView(this).apply {
-            text = "🎀 Version 1.2.0 (Cute Edition)"
+            text = "🎀 Version 1.3.0 (Cute Edition)"
             textSize = 12f
             setTextColor(Color.parseColor("#FF4D6D"))
             typeface = Typeface.DEFAULT_BOLD
@@ -155,9 +173,149 @@ class SettingsActivity : AppCompatActivity() {
         }
         statusCard.addView(tvSelectedVideoSub)
 
+        // 壁紙エンジンで再生エラーが起きていた場合に表示する注意書き
+        tvPlaybackError = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setTextColor(Color.parseColor("#C9184A"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        statusCard.addView(tvPlaybackError)
+
         rootLayout.addView(statusCard)
 
-        // 5. 動画選択ボタン
+        // 5. 動画プレビューカード
+        previewCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.bg_cute_card)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(20)
+            }
+            visibility = View.GONE
+        }
+
+        val tvPreviewLabel = TextView(this).apply {
+            text = "👀 動画プレビュー"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FF4D6D"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        previewCard.addView(tvPreviewLabel)
+
+        playerView = PlayerView(this).apply {
+            useController = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(220)
+            )
+        }
+        previewCard.addView(playerView)
+
+        rootLayout.addView(previewCard)
+
+        // 6. フィット方法（crop / fit）カード
+        val fitCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.bg_cute_card)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(20)
+            }
+        }
+
+        val tvFitLabel = TextView(this).apply {
+            text = "🖼️ 動画の表示方法（フィット）"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FF4D6D"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(4)
+            }
+        }
+        fitCard.addView(tvFitLabel)
+
+        val tvFitDesc = TextView(this).apply {
+            text = "「全面に合わせる」は画面いっぱいに広がり端が少し切り取られます。「全体を表示」は動画全体が収まります。"
+            textSize = 11f
+            setTextColor(Color.parseColor("#9E8B89"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        fitCard.addView(tvFitDesc)
+
+        val fitRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        btnFitCrop = Button(this).apply {
+            text = "全面に合わせる"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                dp(46),
+                1f
+            ).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener {
+                WallpaperPreferences.saveFitMode(this@SettingsActivity, WallpaperPreferences.FIT_MODE_CROP)
+                refreshFitModeButtons()
+                applyPreviewResizeMode()
+            }
+        }
+        fitRow.addView(btnFitCrop)
+
+        btnFitFit = Button(this).apply {
+            text = "全体を表示"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                dp(46),
+                1f
+            ).apply {
+                marginStart = dp(6)
+            }
+            setOnClickListener {
+                WallpaperPreferences.saveFitMode(this@SettingsActivity, WallpaperPreferences.FIT_MODE_FIT)
+                refreshFitModeButtons()
+                applyPreviewResizeMode()
+            }
+        }
+        fitRow.addView(btnFitFit)
+
+        fitCard.addView(fitRow)
+        rootLayout.addView(fitCard)
+
+        // 7. 動画選択ボタン
         val btnSelect = Button(this).apply {
             text = "💖 好きな動画を選ぶ (推し・ペット)"
             textSize = 15f
@@ -177,7 +335,7 @@ class SettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(btnSelect)
 
-        // 6. 壁紙設定ボタン
+        // 8. 壁紙設定ボタン
         val btnSetWallpaper = Button(this).apply {
             text = "🌸 ホーム画面の壁紙に設定する"
             textSize = 15f
@@ -203,7 +361,7 @@ class SettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(btnSetWallpaper)
 
-        // 7. 安心ポイントカード
+        // 9. 安心ポイントカード
         val safetyCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.bg_cute_card)
@@ -237,14 +395,92 @@ class SettingsActivity : AppCompatActivity() {
         rootLayout.addView(safetyCard)
 
         // 永続化されたURIがあれば表示更新
-        val currentUri = WallpaperPreferences.getSelectedVideoUri(this)
-        if (currentUri != null) {
-            val fileName = getFileNameFromUri(currentUri)
-            updateVideoStatusDisplay(fileName)
+        currentVideoUri = WallpaperPreferences.getSelectedVideoUri(this)
+        currentVideoUri?.let { uri ->
+            updateVideoStatusDisplay(getFileNameFromUri(uri))
+            setupPreview(uri)
         }
+        refreshFitModeButtons()
+        refreshPlaybackErrorDisplay()
 
         scrollView.addView(rootLayout)
         setContentView(scrollView)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 壁紙側で起きた再生エラーの状態を取り直す
+        refreshPlaybackErrorDisplay()
+        previewPlayer?.play()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        previewPlayer?.pause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        previewPlayer?.release()
+        previewPlayer = null
+    }
+
+    /** 設定画面内のプレビュー再生を準備する（音声トラックは無効化して無音にする） */
+    private fun setupPreview(uri: Uri) {
+        previewCard.visibility = View.VISIBLE
+        if (previewPlayer == null) {
+            val trackSelector = DefaultTrackSelector(this).apply {
+                parameters = buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                    .build()
+            }
+            previewPlayer = ExoPlayer.Builder(this)
+                .setTrackSelector(trackSelector)
+                .build()
+            playerView.player = previewPlayer
+        }
+        applyPreviewResizeMode()
+        previewPlayer?.apply {
+            setMediaItem(MediaItem.fromUri(uri))
+            repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
+            prepare()
+            play()
+        }
+    }
+
+    private fun applyPreviewResizeMode() {
+        playerView.resizeMode = if (WallpaperPreferences.getFitMode(this) == WallpaperPreferences.FIT_MODE_FIT) {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT
+        } else {
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        }
+    }
+
+    private fun refreshFitModeButtons() {
+        val isCrop = WallpaperPreferences.getFitMode(this) != WallpaperPreferences.FIT_MODE_FIT
+        styleFitButton(btnFitCrop, selected = isCrop)
+        styleFitButton(btnFitFit, selected = !isCrop)
+    }
+
+    private fun styleFitButton(button: Button, selected: Boolean) {
+        if (selected) {
+            button.background = ContextCompat.getDrawable(this, R.drawable.bg_cute_btn_select)
+            button.setTextColor(Color.WHITE)
+        } else {
+            button.background = ContextCompat.getDrawable(this, R.drawable.bg_cute_card)
+            button.setTextColor(Color.parseColor("#786563"))
+        }
+    }
+
+    private fun refreshPlaybackErrorDisplay() {
+        val error = WallpaperPreferences.getPlaybackError(this)
+        if (error.isNullOrBlank()) {
+            tvPlaybackError.visibility = View.GONE
+            tvPlaybackError.text = ""
+        } else {
+            tvPlaybackError.visibility = View.VISIBLE
+            tvPlaybackError.text = "⚠️ 壁紙の再生で問題が起きました：$error\n対応できない形式の動画の可能性があります。別の動画を選び直してみてください。"
+        }
     }
 
     private fun createFeatureRow(title: String, desc: String): View {
