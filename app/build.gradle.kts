@@ -21,8 +21,8 @@ android {
         minSdk = 26
         targetSdk = 34
         // バージョンの単一の源はこのファイル。設定画面は PackageManager から読み取る。
-        versionCode = 20
-        versionName = "2.0.0"
+        versionCode = 21
+        versionName = "2.0.1"
     }
 
     signingConfigs {
@@ -68,8 +68,11 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.activity:activity-compose:1.9.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.0")
+    // activity-compose / lifecycle-runtime-compose は Compose BOM 2024.06.00（UI 1.6.8）と
+    // 整合する組み合わせに固定する。lifecycle 2.8.0 は LocalLifecycleOwner の提供元が
+    // 変わり、UI 1.6.8 では初回コンポジションで IllegalStateException になるため上げない。
+    implementation("androidx.activity:activity-compose:1.8.2")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.7.0")
 
     // Jetpack Compose
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
