@@ -14,6 +14,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.service.wallpaper.WallpaperService
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -31,6 +32,19 @@ import java.util.concurrent.Executors
 
 /** 非表示がこの時間続いたらプレイヤーを解放する（5分） */
 private const val HIDDEN_RELEASE_DELAY_MS = 5 * 60 * 1000L
+
+/** 再生エラー時の自動リトライ間隔（バックオフ）。この回数を使い切ったら自動リトライは止め、
+ *  次回表示時（onVisibilityChanged）にプレイヤー再生成で復旧を試みる */
+private val ERROR_RETRY_DELAYS_MS = longArrayOf(3_000L, 10_000L, 30_000L, 60_000L, 60_000L, 60_000L)
+
+/** リトライがこの回数に達したら、再 prepare ではなくプレイヤー自体を作り直す */
+private const val RECREATE_PLAYER_AFTER_RETRIES = 3
+
+/** ウォッチドッグの確認間隔（表示中のみ） */
+private const val WATCHDOG_INTERVAL_MS = 10_000L
+
+/** ウォッチドッグで停滞をこの回数連続検知したら再初期化する（10秒×3＝約30秒停滞） */
+private const val WATCHDOG_STALL_LIMIT = 3
 
 /** 音声トラックを無効化した ExoPlayer を作る（壁紙・プレビュー共通） */
 internal fun createSilentPlayer(context: Context): ExoPlayer {
@@ -62,6 +76,16 @@ class MovieWallpaperService : WallpaperService() {
         /** ACTION_BATTERY_LOW を受けたら true。BATTERY_OKAY が来るまで再表示でも再開しない */
         private var batteryLowLatched = false
 
+        /** 再生エラー状態。READY 復帰・プレイヤー再生成・動画切替で解除する */
+        private var inErrorState = false
+
+        /** エラー自動リトライの試行回数 */
+        private var retryAttempt = 0
+
+        /** ウォッチドッグ用：前回確認時の再生位置と停滞連続回数 */
+        private var lastWatchdogPositionMs = -1L
+        private var watchdogStallCount = 0
+
         private var videoWidth = 0
         private var videoHeight = 0
         private var loadedUri: Uri? = null
@@ -73,9 +97,22 @@ class MovieWallpaperService : WallpaperService() {
 
         private val releasePlayerRunnable = Runnable { runCatching { releasePlayer() } }
 
-        private val batteryReceiver = object : BroadcastReceiver() {
+        private val errorRetryRunnable = Runnable {
+            guard("errorRetry") { performErrorRetry() }
+        }
+
+        private val watchdogRunnable: Runnable = object : Runnable {
+            override fun run() {
+                guard("watchdog") { checkWatchdog() }
+                if (isVisibleNow) {
+                    handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+                }
+            }
+        }
+
+        private val powerReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                guard("batteryReceiver") {
+                guard("powerReceiver") {
                     when (intent?.action) {
                         Intent.ACTION_BATTERY_LOW -> {
                             batteryLowLatched = true
@@ -85,6 +122,20 @@ class MovieWallpaperService : WallpaperService() {
                             batteryLowLatched = false
                             applyPlaybackState()
                         }
+                        Intent.ACTION_POWER_CONNECTED -> {
+                            // 充電開始で残量が閾値を超えていればラッチを解く。
+                            // 閾値以下の間は PowerPolicy 側でも停止判定になる
+                            if (powerPolicy.currentBatteryPct() >
+                                PowerPolicy.LOW_BATTERY_THRESHOLD_PCT
+                            ) {
+                                batteryLowLatched = false
+                            }
+                            applyPlaybackState()
+                        }
+                        // 省電力モードの切替・充電終了でも再生状態を再評価する
+                        // （省電力解除後に画面切替まで再開しない、を防ぐ）
+                        PowerManager.ACTION_POWER_SAVE_MODE_CHANGED,
+                        Intent.ACTION_POWER_DISCONNECTED -> applyPlaybackState()
                     }
                 }
             }
@@ -95,6 +146,20 @@ class MovieWallpaperService : WallpaperService() {
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     userPaused = !userPaused
+                    // 誤爆停止に気づけるよう、設定画面の状態欄にも出す
+                    // （エラー表示中は上書きしない）
+                    if (!inErrorState) {
+                        runCatching {
+                            WallpaperPreferences.savePlaybackError(
+                                appContext,
+                                if (userPaused) {
+                                    "ダブルタップで一時停止中（もう一度ダブルタップで再開）"
+                                } else {
+                                    null
+                                }
+                            )
+                        }
+                    }
                     applyPlaybackState()
                     return true
                 }
@@ -103,18 +168,26 @@ class MovieWallpaperService : WallpaperService() {
 
         private val playerListener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                inErrorState = true
                 runCatching {
                     WallpaperPreferences.savePlaybackError(
                         appContext,
-                        "再生エラー: ${error.errorCodeName}"
+                        "再生エラー: ${error.errorCodeName}（自動復旧を試みています）"
                     )
                 }
                 runCatching { showFallback() }
+                // エラー1回で静止画のまま固定されないよう、バックオフ付きで再試行する
+                scheduleErrorRetry()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    runCatching { WallpaperPreferences.savePlaybackError(appContext, null) }
+                    inErrorState = false
+                    retryAttempt = 0
+                    handler.removeCallbacks(errorRetryRunnable)
+                    if (!userPaused) {
+                        runCatching { WallpaperPreferences.savePlaybackError(appContext, null) }
+                    }
                 }
             }
 
@@ -131,25 +204,33 @@ class MovieWallpaperService : WallpaperService() {
             super.onCreate(surfaceHolder)
             guard("onCreate") {
                 setTouchEventsEnabled(true)
+                // エンジン再生成時はダブルタップ停止を引き継がない
+                // （誤爆で止めたまま壁紙再設定しても直らない、を防ぐ）
+                userPaused = false
                 batteryLowLatched = detectInitialBatteryLow()
                 val filter = IntentFilter().apply {
                     addAction(Intent.ACTION_BATTERY_LOW)
                     addAction(Intent.ACTION_BATTERY_OKAY)
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
+                    addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
                 }
                 if (Build.VERSION.SDK_INT >= 33) {
                     this@MovieWallpaperService.registerReceiver(
-                        batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED
+                        powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED
                     )
                 } else {
-                    this@MovieWallpaperService.registerReceiver(batteryReceiver, filter)
+                    this@MovieWallpaperService.registerReceiver(powerReceiver, filter)
                 }
             }
         }
 
         override fun onDestroy() {
             handler.removeCallbacks(releasePlayerRunnable)
+            handler.removeCallbacks(errorRetryRunnable)
+            handler.removeCallbacks(watchdogRunnable)
             runCatching {
-                this@MovieWallpaperService.unregisterReceiver(batteryReceiver)
+                this@MovieWallpaperService.unregisterReceiver(powerReceiver)
             }
             runCatching { releasePlayer() }
             runCatching { thumbnailExecutor.shutdownNow() }
@@ -171,6 +252,8 @@ class MovieWallpaperService : WallpaperService() {
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             handler.removeCallbacks(releasePlayerRunnable)
+            handler.removeCallbacks(errorRetryRunnable)
+            handler.removeCallbacks(watchdogRunnable)
             lastFixedWidth = -1
             lastFixedHeight = -1
             runCatching { releasePlayer() }
@@ -186,11 +269,18 @@ class MovieWallpaperService : WallpaperService() {
                     ensurePlayer()
                     if (maybeRotateDaily()) {
                         loadActiveVideo()
+                    } else {
+                        // エラー状態のまま戻ってきたら、壁紙再設定なしで復旧を試みる
+                        recoverIfError()
                     }
                     applyPlaybackState()
+                    startWatchdog()
                 }
             } else {
                 runCatching { player?.pause() }
+                handler.removeCallbacks(watchdogRunnable)
+                lastWatchdogPositionMs = -1L
+                watchdogStallCount = 0
                 handler.postDelayed(releasePlayerRunnable, HIDDEN_RELEASE_DELAY_MS)
             }
         }
@@ -226,6 +316,10 @@ class MovieWallpaperService : WallpaperService() {
 
         private fun ensurePlayer() {
             if (player != null) return
+            // プレイヤーを作り直した時点でエラー状態はリセットする。
+            // retryAttempt はここでは戻さない（戻すと再生成のたびに上限が効かなくなる）。
+            // リセットは READY 復帰・動画切替・表示復帰時の復旧で行う
+            inErrorState = false
             val p = createSilentPlayer(appContext)
             p.repeatMode = Player.REPEAT_MODE_ALL
             p.addListener(playerListener)
@@ -252,6 +346,10 @@ class MovieWallpaperService : WallpaperService() {
                 fallbackBitmap = null
             }
             loadedUri = uri
+            // 動画を読み直すので、前の動画のエラー・リトライ状態は引き継がない
+            inErrorState = false
+            retryAttempt = 0
+            handler.removeCallbacks(errorRetryRunnable)
             if (uri == null) {
                 WallpaperPreferences.savePlaybackError(appContext, "動画が未選択です")
                 showFallback()
@@ -286,12 +384,112 @@ class MovieWallpaperService : WallpaperService() {
 
         // ---- 再生制御 ----
 
+        /** 今この瞬間、再生しているべきか（表示中・手動停止でない・省電力停止でない） */
+        private fun shouldPlayNow(): Boolean =
+            isVisibleNow && !userPaused && !batteryLowLatched &&
+                !powerPolicy.evaluate().shouldPause
+
         private fun applyPlaybackState() {
             val p = player ?: return
             val profile = powerPolicy.evaluate()
             applyFrameRate(profile.targetFrameRate)
             val shouldPlay = isVisibleNow && !userPaused && !batteryLowLatched && !profile.shouldPause
             if (shouldPlay) p.play() else p.pause()
+        }
+
+        // ---- 自動復旧（エラー再試行 / ウォッチドッグ） ----
+
+        /** エラー後の再試行をバックオフ付きで予約する。上限を超えたら予約しない
+         *  （次回表示時の recoverIfError でプレイヤー再生成から再開する） */
+        private fun scheduleErrorRetry() {
+            if (loadedUri == null) return
+            if (retryAttempt >= ERROR_RETRY_DELAYS_MS.size) return
+            val delay = ERROR_RETRY_DELAYS_MS[retryAttempt]
+            retryAttempt++
+            handler.removeCallbacks(errorRetryRunnable)
+            handler.postDelayed(errorRetryRunnable, delay)
+        }
+
+        private fun performErrorRetry() {
+            val uri = loadedUri ?: return
+            if (!inErrorState) return
+            if (retryAttempt >= RECREATE_PLAYER_AFTER_RETRIES) {
+                // 再 prepare で直らないエラーはプレイヤー自体を作り直す
+                recreatePlayer()
+            } else {
+                val p = player ?: run { ensurePlayer(); applyPlaybackState(); return }
+                p.setMediaItem(MediaItem.fromUri(uri))
+                p.prepare()
+            }
+            applyPlaybackState()
+        }
+
+        /** 表示復帰時にエラー状態なら、プレイヤー再生成で即座に復旧を試みる */
+        private fun recoverIfError() {
+            if (!inErrorState && player?.playerError == null) return
+            handler.removeCallbacks(errorRetryRunnable)
+            retryAttempt = 0
+            recreatePlayer()
+        }
+
+        private fun recreatePlayer() {
+            releasePlayer()
+            ensurePlayer() // loadedUri があれば再読込・prepare まで行う
+            lastWatchdogPositionMs = -1L
+            watchdogStallCount = 0
+        }
+
+        private fun startWatchdog() {
+            handler.removeCallbacks(watchdogRunnable)
+            lastWatchdogPositionMs = -1L
+            watchdogStallCount = 0
+            handler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
+        }
+
+        /**
+         * 再生しているはずなのに進んでいない状態（無言停止）を検知して再初期化する。
+         * 手動停止・省電力停止・非表示・エラー再試行中は対象外（誤検知防止）。
+         */
+        private fun checkWatchdog() {
+            val p = player ?: return
+            if (!shouldPlayNow() || inErrorState) {
+                lastWatchdogPositionMs = -1L
+                watchdogStallCount = 0
+                return
+            }
+            val stalled = when {
+                p.isPlaying -> {
+                    val pos = p.currentPosition
+                    val dur = p.duration
+                    // ループで先頭に戻った場合（pos が減る）は進行とみなす。
+                    // 終端付近で止まっている場合も停滞として数える
+                    val progressed = lastWatchdogPositionMs < 0 ||
+                        pos != lastWatchdogPositionMs
+                    lastWatchdogPositionMs = pos
+                    !progressed && (dur <= 0 || pos < dur - 500)
+                }
+                // READY なのに再生していない／バッファリングが長引いている
+                p.playbackState == Player.STATE_READY ||
+                    p.playbackState == Player.STATE_BUFFERING -> true
+                else -> false
+            }
+            if (!stalled) {
+                watchdogStallCount = 0
+                return
+            }
+            watchdogStallCount++
+            if (watchdogStallCount >= WATCHDOG_STALL_LIMIT) {
+                watchdogStallCount = 0
+                lastWatchdogPositionMs = -1L
+                runCatching {
+                    WallpaperPreferences.savePlaybackError(
+                        appContext,
+                        "再生停滞を検知し、自動復旧しました"
+                    )
+                }
+                recreatePlayer()
+                applyPlaybackState()
+            }
         }
 
         private fun applyFrameRate(frameRate: Float) {
