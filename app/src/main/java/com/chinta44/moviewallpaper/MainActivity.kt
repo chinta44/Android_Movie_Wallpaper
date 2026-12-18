@@ -582,6 +582,18 @@ private fun VideoPreview(uri: Uri, fitMode: String) {
         }
     }
     DisposableEffect(player) {
+        // 設定画面が裏に回ったらプレビューを止めてデコーダーを解放する。
+        // 止めないと壁紙側とデコーダーを取り合い、壁紙が
+        // ERROR_CODE_DECODER_INIT_FAILED で復旧できなくなることがある
+        val lifecycle = (context as? ComponentActivity)?.lifecycle
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> player.pause()
+                Lifecycle.Event.ON_RESUME -> player.play()
+                else -> Unit
+            }
+        }
+        lifecycle?.addObserver(lifecycleObserver)
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -599,6 +611,7 @@ private fun VideoPreview(uri: Uri, fitMode: String) {
         }
         player.addListener(listener)
         onDispose {
+            lifecycle?.removeObserver(lifecycleObserver)
             player.removeListener(listener)
             player.release()
         }

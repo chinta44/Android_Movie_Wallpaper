@@ -25,7 +25,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import java.time.LocalDate
 import java.util.concurrent.Executors
@@ -37,6 +40,11 @@ private const val HIDDEN_RELEASE_DELAY_MS = 5 * 60 * 1000L
  *  次回表示時（onVisibilityChanged）にプレイヤー再生成で復旧を試みる */
 private val ERROR_RETRY_DELAYS_MS = longArrayOf(3_000L, 10_000L, 30_000L, 60_000L, 60_000L, 60_000L)
 
+/** バックオフを使い切った後も諦めず、この間隔で再試行し続ける（5分）。
+ *  以前は6回で打ち切っていたため、一時的なデコーダー初期化失敗でも
+ *  壁紙を設定し直すまで静止画のまま固定されてしまった */
+private const val ERROR_RETRY_MAX_DELAY_MS = 5 * 60 * 1000L
+
 /** リトライがこの回数に達したら、再 prepare ではなくプレイヤー自体を作り直す */
 private const val RECREATE_PLAYER_AFTER_RETRIES = 3
 
@@ -47,13 +55,31 @@ private const val WATCHDOG_INTERVAL_MS = 10_000L
 private const val WATCHDOG_STALL_LIMIT = 3
 
 /** 音声トラックを無効化した ExoPlayer を作る（壁紙・プレビュー共通） */
-internal fun createSilentPlayer(context: Context): ExoPlayer {
+internal fun createSilentPlayer(
+    context: Context,
+    preferSoftwareDecoder: Boolean = false
+): ExoPlayer {
     val trackSelector = DefaultTrackSelector(context).apply {
         setParameters(
             buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
         )
     }
-    return ExoPlayer.Builder(context)
+    val renderersFactory = DefaultRenderersFactory(context)
+        // ハードウェアデコーダーが掴めない／初期化に失敗したら
+        // 別のデコーダー（ソフトウェア含む）へフォールバックさせる
+        .setEnableDecoderFallback(true)
+    if (preferSoftwareDecoder) {
+        // 再試行を繰り返しても初期化できない場合はソフトウェアデコーダーを優先する。
+        // 端末のハードウェアデコーダーのインスタンス上限や固着を回避するため
+        renderersFactory.setMediaCodecSelector(MediaCodecSelector { mimeType, secure, tunneling ->
+            MediaCodecUtil.getDecoderInfos(mimeType, secure, tunneling)
+                .sortedByDescending { info ->
+                    info.name.startsWith("c2.android.") ||
+                        info.name.startsWith("OMX.google.")
+                }
+        })
+    }
+    return ExoPlayer.Builder(context, renderersFactory)
         .setTrackSelector(trackSelector)
         .build()
 }
@@ -81,6 +107,9 @@ class MovieWallpaperService : WallpaperService() {
 
         /** エラー自動リトライの試行回数 */
         private var retryAttempt = 0
+
+        /** 再試行が続いたらソフトウェアデコーダー優先で作り直す */
+        private var preferSoftwareDecoder = false
 
         /** ウォッチドッグ用：前回確認時の再生位置と停滞連続回数 */
         private var lastWatchdogPositionMs = -1L
@@ -184,6 +213,7 @@ class MovieWallpaperService : WallpaperService() {
                 if (playbackState == Player.STATE_READY) {
                     inErrorState = false
                     retryAttempt = 0
+                    preferSoftwareDecoder = false
                     handler.removeCallbacks(errorRetryRunnable)
                     if (!userPaused) {
                         runCatching { WallpaperPreferences.savePlaybackError(appContext, null) }
@@ -320,7 +350,7 @@ class MovieWallpaperService : WallpaperService() {
             // retryAttempt はここでは戻さない（戻すと再生成のたびに上限が効かなくなる）。
             // リセットは READY 復帰・動画切替・表示復帰時の復旧で行う
             inErrorState = false
-            val p = createSilentPlayer(appContext)
+            val p = createSilentPlayer(appContext, preferSoftwareDecoder)
             p.repeatMode = Player.REPEAT_MODE_ALL
             p.addListener(playerListener)
             p.setVideoSurfaceHolder(surfaceHolder)
@@ -349,6 +379,7 @@ class MovieWallpaperService : WallpaperService() {
             // 動画を読み直すので、前の動画のエラー・リトライ状態は引き継がない
             inErrorState = false
             retryAttempt = 0
+            preferSoftwareDecoder = false
             handler.removeCallbacks(errorRetryRunnable)
             if (uri == null) {
                 WallpaperPreferences.savePlaybackError(appContext, "動画が未選択です")
@@ -403,8 +434,13 @@ class MovieWallpaperService : WallpaperService() {
          *  （次回表示時の recoverIfError でプレイヤー再生成から再開する） */
         private fun scheduleErrorRetry() {
             if (loadedUri == null) return
-            if (retryAttempt >= ERROR_RETRY_DELAYS_MS.size) return
-            val delay = ERROR_RETRY_DELAYS_MS[retryAttempt]
+            // 上限で打ち切らない。間隔を伸ばしながら再試行し続けることで、
+            // デコーダーが解放された時点で自然に復旧する
+            val delay = if (retryAttempt < ERROR_RETRY_DELAYS_MS.size) {
+                ERROR_RETRY_DELAYS_MS[retryAttempt]
+            } else {
+                ERROR_RETRY_MAX_DELAY_MS
+            }
             retryAttempt++
             handler.removeCallbacks(errorRetryRunnable)
             handler.postDelayed(errorRetryRunnable, delay)
@@ -413,11 +449,19 @@ class MovieWallpaperService : WallpaperService() {
         private fun performErrorRetry() {
             val uri = loadedUri ?: return
             if (!inErrorState) return
+            if (!isVisibleNow) {
+                // 非表示中はデコーダーを掴みにいかない（プレビュー等と競合するため）。
+                // 表示復帰時の recoverIfError でも復旧を試みる
+                handler.postDelayed(errorRetryRunnable, 60_000L)
+                return
+            }
             if (retryAttempt >= RECREATE_PLAYER_AFTER_RETRIES) {
+                preferSoftwareDecoder = true
                 // 再 prepare で直らないエラーはプレイヤー自体を作り直す
                 recreatePlayer()
             } else {
                 val p = player ?: run { ensurePlayer(); applyPlaybackState(); return }
+                p.setVideoSurfaceHolder(surfaceHolder)
                 p.setMediaItem(MediaItem.fromUri(uri))
                 p.prepare()
             }
@@ -552,6 +596,13 @@ class MovieWallpaperService : WallpaperService() {
         // ---- 静止画フォールバック ----
 
         private fun showFallback() {
+            // 重要: ExoPlayer（MediaCodec）が使っている Surface に lockCanvas で
+            // 静止画を描くと、Surface がCPU描画用に切り替わり、その後の
+            // デコーダー初期化が ERROR_CODE_DECODER_INIT_FAILED で失敗し続ける
+            // ことがある（プレイヤーを作り直しても同じ Surface を使うため直らず、
+            // 壁紙の再設定でしか復旧しなかった）。動画再生中／エラー再試行中は
+            // 静止画を描かず、最後のフレームのまま自動復旧を待つ。
+            if (loadedUri != null && player != null) return
             val uri = loadedUri
             if (uri == null) {
                 drawFallbackBitmap(null)
